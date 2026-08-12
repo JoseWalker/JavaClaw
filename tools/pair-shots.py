@@ -15,6 +15,7 @@ Reads   .ui-shots/<run-name>-<state>.png   (JavaClaw, produced by ui-harness.sh)
         .ui-shots/ref/owui-<state>.png     (reference, produced by capture_reference_full.py)
 Writes  .ui-shots/pairs/<run-name>/<state>/{A.png,B.png}
         .ui-shots/pairs/<run-name>/answer-key.json
+        .ui-shots/pairs/<run-name>/corpus-notes.txt   known asymmetries, for the critic to read
 """
 import hashlib
 import json
@@ -23,6 +24,37 @@ import random
 import shutil
 import sys
 
+
+# Known asymmetries in the frozen reference corpus.
+#
+# The reference images in .ui-shots/ref are not recaptured between rounds - they are the fixed
+# comparison target - so a defect found in how they were taken cannot be corrected by taking them
+# again. It can only be declared. Both capture scripts have been corrected for the next time the
+# reference is rebuilt; until then these three differences are properties of the corpus itself, and
+# a critic scoring density, navigation or theming needs them in hand rather than having to infer
+# them from the images.
+CORPUS_NOTES = """\
+Known asymmetries in this corpus. Read before scoring axes 3, 5 and 7.
+
+1. Navigation state. The reference was captured with its navigation collapsed to a 41px icon rail
+   in all six desktop states; JavaClaw is captured with its 280px conversation column open. Content
+   per screen therefore differs by roughly 240px of horizontal room before any design decision is
+   taken into account. Do not read a density or navigation difference off a desktop pair without
+   accounting for it. capture-reference.py now opens the nav; this corpus predates that.
+
+2. Anonymisation. The product name and mark are reworded on the JavaClaw side and were not on the
+   reference side, because the reference script's selectors matched nothing in Open WebUI's chrome.
+   Both scripts now do the same thing and report what they changed, but in this corpus one side is
+   anonymised and one is not - so the anonymisation is itself a way to sort the pair. If you use it,
+   say so in the report rather than letting it decide a score.
+
+3. Dataset. In the reference corpus, the light and dark captures of the same named state were taken
+   against different conversation histories, so a difference between them is not necessarily a
+   theme difference. The JavaClaw side now photographs both themes against one dataset: the empty
+   states are taken from an identical column, and the answered and rich states are one generated
+   thread read back in both themes. Only the streaming state is produced live in each theme, and
+   only there do the two transcripts legitimately differ.
+"""
 
 def digest(path):
     with open(path, "rb") as fh:
@@ -104,10 +136,14 @@ def main():
                       "B": "reference" if ours_is_a else "javaclaw"}
         paired.append(state)
 
+    with open(os.path.join(out, "corpus-notes.txt"), "w") as fh:
+        fh.write(CORPUS_NOTES)
+
     with open(os.path.join(out, "answer-key.json"), "w") as fh:
         json.dump({"run": run, "mapping": key}, fh, indent=2)
 
     print(f"paired {len(paired)} states into {out}")
+    print(f"  corpus notes written to {os.path.join(out, 'corpus-notes.txt')} - the critic must read them")
     for state in paired:
         print(f"  {state}")
     if missing:

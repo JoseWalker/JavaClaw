@@ -42,34 +42,92 @@ log = lambda m: print(m, flush=True)
 
 
 def neutralise_branding(page):
-    """Blank the wordmark, for the same narrow reason as on the JavaClaw side.
+    """Reword the product's name and its mark, exactly as the JavaClaw side does.
 
-    Only the name and the mark are covered, and their boxes stay in place so nothing reflows. This
-    does not hide which product this is from anyone who knows it; it removes the label that would
-    otherwise let a critic sort the pair without looking at the design at all.
+    The two sides have to do the same thing or the anonymisation is itself a tell. They did not.
+    This side used to hide `img[alt*=logo]`, `[class*=logo]` and `[class*=brand]`, none of which
+    matches anything in Open WebUI's chrome - so it rewrote nothing at all while the JavaClaw side
+    rewrote four elements, and "the image whose name was removed" became a reliable way to sort the
+    pair without looking at the design.
+
+    So: same text-node walk, same replacement string, and the mark is reworded rather than hidden -
+    two letters that are not the product's, in the same box, at the same size. Nothing under review
+    is hidden on either side and nothing reflows.
+
+    Returns what it actually changed. A rewrite that silently matches nothing is the failure this
+    function shipped with, so the count is reported at every shot and compared across the two sides.
     """
-    page.evaluate(
+    changed = page.evaluate(
         """
-        // Text nodes, for the same reason as on the JavaClaw side: an element-level match misses a
-        // name sitting beside a sibling element.
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-        const hits = [];
-        while (walker.nextNode()) {
-          if (walker.currentNode.nodeValue.includes('Open WebUI')) { hits.push(walker.currentNode); }
-        }
-        hits.forEach(n => { n.nodeValue = n.nodeValue.replace(/Open WebUI/g, 'the assistant'); });
+        () => {
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          const hits = [];
+          while (walker.nextNode()) {
+            if (/Open\\s?WebUI/i.test(walker.currentNode.nodeValue)) { hits.push(walker.currentNode); }
+          }
+          hits.forEach(n => { n.nodeValue = n.nodeValue.replace(/Open\\s?WebUI/gi, 'the assistant'); });
 
-        document.querySelectorAll('img[alt*="logo" i], [class*="logo" i], [class*="brand" i]')
-          .forEach(el => { el.style.visibility = 'hidden'; });
+          // The mark carries the initials, which are the identifying part; the square it sits in is
+          // design under review. Swap the letters, keep the object - the JavaClaw side's rule.
+          const marks = [...document.querySelectorAll(
+              'img[alt*="logo" i], [class*="logo" i], [class*="brand" i]')];
+          marks.forEach(el => {
+            if (el.tagName === 'IMG') { el.setAttribute('alt', 'TA'); }
+            else if (!el.querySelector('img, svg')) { el.textContent = 'TA'; }
+          });
+          return {text: hits.length, marks: marks.length};
+        }
         """
     )
     page.wait_for_timeout(150)
+    return changed
+
+
+def expand_nav(page):
+    """Open the reference's navigation column before photographing a desktop state.
+
+    The reference corpus this replaces was captured with the nav collapsed to a 41px icon rail in
+    all six desktop states, against a JavaClaw side captured with its 280px column open. Density and
+    navigation cannot be scored across that: one image is showing its conversation history and the
+    other is showing five icons, and every "content per screen" comparison drawn from the pair is
+    measuring the difference in nav state rather than the difference in layout.
+
+    Both sides are photographed with navigation showing, because that is the state a reader who has
+    a history is in. Reported rather than assumed - a toggle that stops matching would otherwise put
+    the corpus back where it was without anything saying so.
+    """
+    width = page.evaluate(
+        "() => {const n=document.querySelector('#sidebar, nav, [class*=\"sidebar\" i]');"
+        " return n ? Math.round(n.getBoundingClientRect().width) : 0;}"
+    )
+    if width >= 160:
+        log(f"  nav already open ({width}px)")
+        return width
+    for sel in ["#sidebar-toggle-button", "button[aria-label*='sidebar' i]",
+                "button[aria-label*='menu' i]"]:
+        loc = page.locator(sel)
+        if loc.count() and loc.first.is_visible():
+            loc.first.click()
+            page.wait_for_timeout(700)
+            break
+    opened = page.evaluate(
+        "() => {const n=document.querySelector('#sidebar, nav, [class*=\"sidebar\" i]');"
+        " return n ? Math.round(n.getBoundingClientRect().width) : 0;}"
+    )
+    log(f"  nav {width}px -> {opened}px")
+    if opened < 160:
+        log("  WARNING: the nav is still collapsed - this corpus is not comparable on density")
+    return opened
 
 
 def shoot(page, name):
-    neutralise_branding(page)
+    changed = neutralise_branding(page)
     page.screenshot(path=f"{OUT}/{name}.png", full_page=False)
-    log(f"  wrote {name}.png")
+    log(f"  wrote {name}.png  anonymised text={changed['text']} marks={changed['marks']}")
+    if not changed["text"] and not changed["marks"]:
+        # Loud, because this is the exact way the two sides silently drifted apart: an anonymiser
+        # whose selectors stop matching goes on reporting success by saying nothing.
+        log("  WARNING: nothing was anonymised in this shot - the selectors no longer match")
 
 
 def dismiss_overlays(page):
@@ -219,6 +277,7 @@ def main():
                 log("  ABORTING this pass: no usable model selected")
                 ctx.close()
                 continue
+            expand_nav(page)
             shoot(page, f"owui-desktop-{theme}-empty")
 
             send(page, STREAM_PROMPT)
