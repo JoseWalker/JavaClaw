@@ -7,6 +7,13 @@ on; a name that matches on only one side removes the pair from the comparison in
 The reference runs against the same local Ollama and the same model as JavaClaw, so a difference
 between two paired images is a difference in the interface rather than in the answer.
 
+Blinding is not implemented here any more. The copy that used to live in this file hid
+`img[alt*=logo]`, `[class*=logo]` and `[class*=brand]` - a selector list that matches exactly zero
+elements in the live product, verified against the running container - so this side rewrote nothing
+while the other side rewrote four elements per shot, and "the image whose name was removed" sorted
+every pair in the corpus. Both sides now call one implementation in `blinding.py`, which refuses the
+shot if the product is still identifiable rather than logging that it might be.
+
 Requires the container:
     docker run -d --name owui-ref -p 3111:8080 \
       -e WEBUI_AUTH=False -e OLLAMA_BASE_URL=http://host.docker.internal:11434 \
@@ -15,6 +22,8 @@ Requires the container:
 import os
 import time
 from playwright.sync_api import sync_playwright
+
+import blinding
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(REPO, ".ui-shots", "ref")
@@ -39,48 +48,6 @@ RICH_PROMPT = (
 
 os.makedirs(OUT, exist_ok=True)
 log = lambda m: print(m, flush=True)
-
-
-def neutralise_branding(page):
-    """Reword the product's name and its mark, exactly as the JavaClaw side does.
-
-    The two sides have to do the same thing or the anonymisation is itself a tell. They did not.
-    This side used to hide `img[alt*=logo]`, `[class*=logo]` and `[class*=brand]`, none of which
-    matches anything in Open WebUI's chrome - so it rewrote nothing at all while the JavaClaw side
-    rewrote four elements, and "the image whose name was removed" became a reliable way to sort the
-    pair without looking at the design.
-
-    So: same text-node walk, same replacement string, and the mark is reworded rather than hidden -
-    two letters that are not the product's, in the same box, at the same size. Nothing under review
-    is hidden on either side and nothing reflows.
-
-    Returns what it actually changed. A rewrite that silently matches nothing is the failure this
-    function shipped with, so the count is reported at every shot and compared across the two sides.
-    """
-    changed = page.evaluate(
-        """
-        () => {
-          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-          const hits = [];
-          while (walker.nextNode()) {
-            if (/Open\\s?WebUI/i.test(walker.currentNode.nodeValue)) { hits.push(walker.currentNode); }
-          }
-          hits.forEach(n => { n.nodeValue = n.nodeValue.replace(/Open\\s?WebUI/gi, 'the assistant'); });
-
-          // The mark carries the initials, which are the identifying part; the square it sits in is
-          // design under review. Swap the letters, keep the object - the JavaClaw side's rule.
-          const marks = [...document.querySelectorAll(
-              'img[alt*="logo" i], [class*="logo" i], [class*="brand" i]')];
-          marks.forEach(el => {
-            if (el.tagName === 'IMG') { el.setAttribute('alt', 'TA'); }
-            else if (!el.querySelector('img, svg')) { el.textContent = 'TA'; }
-          });
-          return {text: hits.length, marks: marks.length};
-        }
-        """
-    )
-    page.wait_for_timeout(150)
-    return changed
 
 
 def expand_nav(page):
@@ -120,14 +87,22 @@ def expand_nav(page):
     return opened
 
 
-def shoot(page, name):
-    changed = neutralise_branding(page)
-    page.screenshot(path=f"{OUT}/{name}.png", full_page=False)
-    log(f"  wrote {name}.png  anonymised text={changed['text']} marks={changed['marks']}")
-    if not changed["text"] and not changed["marks"]:
-        # Loud, because this is the exact way the two sides silently drifted apart: an anonymiser
-        # whose selectors stop matching goes on reporting success by saying nothing.
-        log("  WARNING: nothing was anonymised in this shot - the selectors no longer match")
+def shoot(page, state, manifest):
+    """Photograph one state, blinded, and record how it was blinded.
+
+    @param state: the bare state name, without the `owui-` filename prefix. The manifest is keyed by
+        this because it is the pairing contract shared with the other side; the prefix is only a
+        filename convention on this one.
+    @param manifest: the corpus `CaptureManifest`, which this appends to.
+    @raise blinding.BlindingError: if the product is still identifiable after blinding, in which
+        case no file is written. The old behaviour here was to log a warning and photograph anyway,
+        and every image in the frozen corpus went out with its logo intact because of it.
+    """
+    counts = blinding.blind(page, blinding.REFERENCE, state)
+    page.screenshot(path=f"{OUT}/owui-{state}.png", full_page=False)
+    manifest.record(state, counts)
+    log(f"  wrote owui-{state}.png  nav={counts['navWidth']}px blinded text={counts['text']}"
+        f" attrs={counts['attrs']} marks={counts['marks']} images={counts['images']}")
 
 
 def dismiss_overlays(page):
@@ -267,6 +242,8 @@ def session(browser, size, theme):
 
 
 def main():
+    """Capture the reference corpus, and leave behind proof that every shot in it was blinded."""
+    manifest = blinding.CaptureManifest("reference")
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
 
@@ -278,12 +255,12 @@ def main():
                 ctx.close()
                 continue
             expand_nav(page)
-            shoot(page, f"owui-desktop-{theme}-empty")
+            shoot(page, f"desktop-{theme}-empty", manifest)
 
             send(page, STREAM_PROMPT)
             streaming = wait_for_streaming(page)
             mid = len(answer_text(page))
-            shoot(page, f"owui-desktop-{theme}-streaming")
+            shoot(page, f"desktop-{theme}-streaming", manifest)
             wait_for_answer(page)
             end = len(answer_text(page))
             log(f"  streaming observed={streaming} chars at shot={mid} final={end}"
@@ -291,12 +268,12 @@ def main():
 
             send(page, PROSE_PROMPT)
             ok = wait_for_answer(page)
-            shoot(page, f"owui-desktop-{theme}-answered")
+            shoot(page, f"desktop-{theme}-answered", manifest)
             log(f"  prose settled={ok} chars={len(answer_text(page))}")
 
             send(page, RICH_PROMPT)
             ok = wait_for_answer(page)
-            shoot(page, f"owui-desktop-{theme}-rich")
+            shoot(page, f"desktop-{theme}-rich", manifest)
             log(f"  rich settled={ok} chars={len(answer_text(page))}")
             ctx.close()
 
@@ -308,7 +285,7 @@ def main():
             # same exchange at all.
             if not select_model(page):
                 log(f"  WARNING: {label} captured with the default model, not {MODEL}")
-            shoot(page, f"owui-{label}-light-empty")
+            shoot(page, f"{label}-light-empty", manifest)
             opened = False
             for sel in ["button[aria-label*='sidebar' i]", "button[aria-label*='menu' i]",
                         "#sidebar-toggle-button"]:
@@ -316,7 +293,7 @@ def main():
                 if loc.count() and loc.first.is_visible():
                     loc.first.click()
                     page.wait_for_timeout(900)
-                    shoot(page, f"owui-{label}-light-drawer")
+                    shoot(page, f"{label}-light-drawer", manifest)
                     opened = True
                     break
             if not opened:
@@ -324,7 +301,13 @@ def main():
             ctx.close()
 
         browser.close()
-    log("done")
+
+    # The manifest is the corpus's proof of blinding, and `pair-shots.py` refuses to publish images
+    # that have none. Written last so a run that aborted part way through leaves a manifest naming
+    # only the states it actually completed, rather than vouching for images it never took.
+    manifest.write(os.path.join(OUT, "capture-manifest.json"))
+    log(f"done - blinding provenance for {len(manifest.states)} states written to"
+        f" {os.path.join(OUT, 'capture-manifest.json')}")
 
 
 if __name__ == "__main__":

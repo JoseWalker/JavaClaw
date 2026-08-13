@@ -8,6 +8,11 @@ treated as a contract between the two scripts.
 Both sides are driven against the same Ollama and the same model, and asked the same two questions,
 so a difference between the two images is a difference in the interface.
 
+Blinding is not implemented here. It used to be, in a `neutralise_branding` whose docstring promised
+to stay symmetric with the reference script's copy of the same idea, and the two drifted apart
+without either one noticing - see `blinding.py` for what that cost. Both sides now call the same
+implementation and neither can succeed at blinding while the other silently does nothing.
+
 Usage:
     python3 tools/capture-javaclaw.py <run-name>
 """
@@ -15,6 +20,8 @@ import os
 import sys
 import time
 from playwright.sync_api import sync_playwright
+
+import blinding
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHOTS = os.path.join(REPO, ".ui-shots")
@@ -45,8 +52,8 @@ def assert_is_the_build(page):
     is indistinguishable from a design defect once it is a PNG - two of the six blocking findings
     that came back were artefacts of it - so the check happens before the shutter, not after.
 
-    Deliberately checked before neutralise_branding runs, because that rewrites the very strings
-    this looks for.
+    Deliberately checked before blinding runs, because blinding rewrites the very strings this
+    looks for.
     """
     state = page.evaluate(
         """
@@ -87,7 +94,19 @@ def history_size(page):
     return page.evaluate("() => document.querySelectorAll('.jc-conv').length")
 
 
-def shoot(page, run, state):
+def shoot(page, run, state, manifest):
+    """Photograph one state, blinded, and record how it was blinded.
+
+    @param page: the page to photograph, already in the state being captured.
+    @param run: the run name, which prefixes the filename.
+    @param state: the state name, shared with the reference side; the pairing contract.
+    @param manifest: the run's `CaptureManifest`, which this appends to.
+    @return: the number of conversations the column was showing, for the caller to compare across
+        sessions.
+    @raise blinding.BlindingError: if the product is still identifiable after blinding. The shot is
+        not written in that case - an image that cannot be blinded must not exist on disk where a
+        later pairing run could pick it up.
+    """
     path = os.path.join(SHOTS, f"{run}-{state}.png")
     # Vaadin's dev-mode overlay is not ours and would appear in one image of every pair.
     page.evaluate("document.querySelectorAll('vaadin-dev-tools,copilot-main').forEach(e=>e.remove())")
@@ -106,13 +125,16 @@ def shoot(page, run, state):
     page.mouse.move(0, 0)
     page.wait_for_timeout(200)
     rows = history_size(page)
-    changed = neutralise_branding(page)
+    # Raises rather than warns. The previous version logged "nothing was anonymised" and took the
+    # photograph anyway, which is how an identifiable corpus was published every round for a whole
+    # programme: a warning in a capture log is not read by the person handed the images.
+    counts = blinding.blind(page, blinding.JAVACLAW, state)
     page.wait_for_timeout(200)
     page.screenshot(path=path, full_page=False)
-    log(f"  wrote {run}-{state}.png  history={rows} anonymised text={changed['text']}"
-        f" marks={changed['marks']}")
-    if not changed["text"] and not changed["marks"]:
-        log("  WARNING: nothing was anonymised in this shot - the selectors no longer match")
+    manifest.record(state, counts)
+    log(f"  wrote {run}-{state}.png  history={rows} nav={counts['navWidth']}px"
+        f" blinded text={counts['text']} attrs={counts['attrs']} marks={counts['marks']}"
+        f" images={counts['images']}")
     return rows
 
 
@@ -193,59 +215,6 @@ def send(page, text):
     page.keyboard.press("Enter")
 
 
-def neutralise_branding(page):
-    """Rename the product so a paired image cannot be identified by its label alone.
-
-    Perfect blinding is not achievable - a reviewer who knows either product will recognise its
-    layout - and the wordmark is part of the design being judged, so this is deliberately narrow.
-    The critic is still required to declare it if it works out which side is which.
-
-    It has to stay symmetric with capture-reference.py, and it did not. That side hides only
-    `img[alt*=logo]`, `[class*=logo]` and `[class*=brand]`, which matches nothing in Open WebUI's
-    header - its mark and its reworded wordmark are both fully painted in the reference corpus. This
-    side additionally matched `[class*=mark]`, so `.jc-mark` and `.jc-sidebar__brand` were both set
-    to visibility:hidden and JavaClaw was photographed with an empty brand band and an empty state
-    with no mark in it, in every image of every round, against a reference that kept both.
-
-    A critic then reported the missing lockup as a blocking defect, and reasonably so: from a still
-    image an element the harness erased is indistinguishable from an element that never painted.
-    Verified with both applications running - the selector hides four visible elements here and zero
-    on the reference.
-
-    So the mark is now reworded rather than erased, exactly like the wordmark beside it: same fill,
-    same size, same letterform, two letters that are not the product's. Nothing under review is
-    hidden on either side, and nothing reflows.
-
-    Returns what it changed, and the reference side now returns the same shape. A rewrite that
-    silently matches nothing is how the two sides drifted apart in the first place, so the counts
-    are printed at every shot rather than trusted.
-    """
-    changed = page.evaluate(
-        """
-        () => {
-          // Walk text nodes rather than elements. Matching on element.textContent misses a name
-          // that sits in a text node beside a sibling element - which is exactly how the composer
-          // hint and the sidebar brand are built - and an earlier version of this silently left
-          // both in place.
-          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-          const hits = [];
-          while (walker.nextNode()) {
-            if (walker.currentNode.nodeValue.includes('JavaClaw')) { hits.push(walker.currentNode); }
-          }
-          hits.forEach(n => { n.nodeValue = n.nodeValue.replace(/JavaClaw/g, 'the assistant'); });
-
-          // The mark carries the initials, which are the identifying part; the square it sits in is
-          // design under review. Swap the letters, keep the object.
-          const marks = [...document.querySelectorAll('.jc-mark')];
-          marks.forEach(el => { el.textContent = 'TA'; });
-          return {text: hits.length, marks: marks.length};
-        }
-        """
-    )
-    page.wait_for_timeout(150)
-    return changed
-
-
 def session(browser, size, theme):
     # The theme is held in the Vaadin session, not in local storage, and nothing is stamped on the
     # document until the visitor makes an explicit choice - before then the stylesheet's
@@ -286,10 +255,14 @@ def open_newest_conversation(page):
 
 
 def main():
+    """Capture the run, and leave behind proof that every shot in it was blinded."""
     if len(sys.argv) != 2:
         sys.exit("usage: capture-javaclaw.py <run-name>")
     run = sys.argv[1]
+    if os.sep in run or run.startswith(".") or os.path.isabs(run):
+        sys.exit("run name must be a plain name, not a path")
     os.makedirs(SHOTS, exist_ok=True)
+    manifest = blinding.CaptureManifest("javaclaw")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -316,7 +289,7 @@ def main():
         baseline = {}
         for theme in ["light", "dark"]:
             log(f"desktop / {theme} / empty")
-            baseline[theme] = shoot(sessions[theme][1], run, f"desktop-{theme}-empty")
+            baseline[theme] = shoot(sessions[theme][1], run, f"desktop-{theme}-empty", manifest)
         if baseline["light"] != baseline["dark"]:
             log(f"  WARNING: the two empty shots hold different histories "
                 f"({baseline['light']} vs {baseline['dark']} rows)")
@@ -329,7 +302,7 @@ def main():
             send(light, prompt)
             ok = wait_for_answer(light)
             written = answer_text(light)
-            shoot(light, run, f"desktop-light-{state}")
+            shoot(light, run, f"desktop-light-{state}", manifest)
             log(f"  light settled={ok} chars={len(written)}")
 
             # The dark session reads the same thread back out of the store rather than asking for
@@ -340,7 +313,7 @@ def main():
             if not open_newest_conversation(dark):
                 log("  WARNING: the dark session found no stored conversation to open")
             mirrored = answer_text(dark)
-            shoot(dark, run, f"desktop-dark-{state}")
+            shoot(dark, run, f"desktop-dark-{state}", manifest)
             # Compared rather than assumed: if the two sessions are not looking at the same answer,
             # the pair is a theme diff plus a content diff and the critic has to be told.
             if mirrored[:200] != written[:200]:
@@ -359,7 +332,7 @@ def main():
             send(page, STREAM_PROMPT)
             streaming = wait_for_streaming(page)
             mid = len(answer_text(page))
-            shoot(page, run, f"desktop-{theme}-streaming")
+            shoot(page, run, f"desktop-{theme}-streaming", manifest)
             wait_for_answer(page)
             end = len(answer_text(page))
             log(f"  streaming observed={streaming} chars at shot={mid} final={end}"
@@ -374,7 +347,7 @@ def main():
         for label, size in [("tablet", (834, 1112)), ("mobile", (390, 844))]:
             log(f"{label} / light")
             ctx, page, errors = session(browser, size, "light")
-            shoot(page, run, f"{label}-light-empty")
+            shoot(page, run, f"{label}-light-empty", manifest)
             opened = False
             # Class first, label second. The label is user-facing copy and will be reworded; the
             # class is structural. Both are listed so a rename of either does not silently drop the
@@ -387,7 +360,7 @@ def main():
                 if loc.count() and loc.first.is_visible():
                     loc.first.click()
                     page.wait_for_timeout(800)
-                    shoot(page, run, f"{label}-light-drawer")
+                    shoot(page, run, f"{label}-light-drawer", manifest)
                     opened = True
                     break
             if not opened:
@@ -397,7 +370,13 @@ def main():
             ctx.close()
 
         browser.close()
-    log("done")
+
+    # Written last, and only if the run got here. Every shot that reached disk raised on failure
+    # rather than warning, so a manifest exists exactly when a blinded corpus exists - which is what
+    # lets `pair-shots.py` refuse images it cannot prove were blinded instead of trusting the log.
+    manifest.write(os.path.join(SHOTS, f"{run}-capture-manifest.json"))
+    log(f"done - blinding provenance for {len(manifest.states)} states written to"
+        f" {run}-capture-manifest.json")
 
 
 if __name__ == "__main__":

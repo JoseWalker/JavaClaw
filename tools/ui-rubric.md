@@ -21,15 +21,49 @@ Do not ship on a score.
 
 ## Blindness
 
-The harness assigns A and B per pair with a shuffle the critic cannot see, and writes the mapping to
-a file the critic is forbidden to open. This does not make the reference unrecognisable - any
-reviewer who knows the product will recognise it - and that is not the point. The point is that the
-critic cannot know **which image is the one its own team produced**, so it cannot round in favour of
-the work. Recognising Open WebUI and preferring it are different acts, and only the second is
-being measured.
+The harness assigns A and B per pair with a shuffle the critic cannot see. The mapping is written to
+a **referee directory outside the critic's tree** (`.ui-shots/referee/<run>/`), not to a file inside
+it that the critic is asked not to open. The critic's directory contains images and one
+side-neutral note, and `pair-shots.py` refuses to publish it if it contains anything else.
 
-If a critic identifies the mapping anyway, it must say so in its report rather than pretend
-otherwise. A concealed guess is worse than a declared one.
+The point is not that the reference is unrecognisable. It is not, and no amount of tooling will make
+it so. The point is that the critic cannot know **which image is the one its own team produced**, so
+it cannot round in favour of the work. Recognising Open WebUI and preferring it are different acts,
+and only the second is being measured.
+
+### Score from the images alone
+
+**A critic scoring a blind pair may not read anything outside its own pair directory.** Not the
+repository's source, not `javaclaw.css` or any other stylesheet, not a component, not a previous
+round's report, not the referee directory. Resolve colours, spacing and tokens by measuring the
+pixels in A.png and B.png.
+
+This is not process hygiene, it is the integrity of the measurement. A stylesheet belongs to exactly
+one of the two sides, so a single token matched against a colour seen in an image identifies that
+image, and every subsequent judgement in that review is made by a critic that knows which screen is
+its own. In the review programme this rule was written after, critics identified the side correctly
+in 100% of pairs, and reading the stylesheet to resolve colours was one of the two ways they did it.
+Once the side is known the comparison has stopped measuring design quality and started measuring
+brand preference, and the resulting number cannot be repaired afterwards - it can only be discarded.
+
+Driving both live applications with Playwright, as the section below requires, is a different
+activity and is still expected: it is measurement of behaviour that a still image cannot show, and
+it is performed against two running products without reading either one's source.
+
+### What blinding does not fix
+
+Open WebUI is recognisable on sight to anyone who has used it, and the harness does not pretend
+otherwise. Layout, iconography, the model-avatar artwork and a dozen smaller habits survive any
+renaming. The harness removes the **mechanical** tells - the product names, the brand marks, the
+answer key, and any asymmetry note that names a side - so that identifying a side becomes a
+judgement the critic makes and must own, rather than a fact the directory handed it.
+
+If a critic works out the mapping anyway, it must say so in its report, say which pair and by what
+cue, and state whether the knowledge arrived before or after it recorded its preference. A concealed
+guess is worse than a declared one. A critic that identifies the side by any route other than
+looking at the design - a leaked note, a file it should not have read, a filename - should stop and
+report the leak rather than complete the round, because a round scored after that point measures
+nothing.
 
 ## Severity
 
