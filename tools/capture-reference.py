@@ -20,6 +20,7 @@ Requires the container:
       ghcr.io/open-webui/open-webui:main
 """
 import os
+import re
 import time
 from playwright.sync_api import sync_playwright
 
@@ -121,29 +122,97 @@ def dismiss_overlays(page):
         pass
 
 
+# The control that opens the model list, and the control that reports which model is currently
+# selected - the same element in this product, which is what makes it usable as both the trigger and
+# the assertion. Verified against the running container: its `aria-label` reads
+# "Selected model: <name>" and its text is the bare model name.
+#
+# The two selectors that used to be here, `button[aria-label*='Select a model' i]` and
+# `#model-selector-0-button`, match zero elements in the live product. They belong to an older
+# Open WebUI. The consequence was not a wrong model, it was no corpus: `main` aborts a desktop pass
+# when this returns False, so both desktop passes were skipped entirely and the tablet and phone
+# passes were captured against the container's default. Kept in the list behind the working one so
+# that rolling the container back to an older image does not break this again in the other direction.
+MODEL_TRIGGER = ("#model-selector-model-button, button[aria-label*='Selected model' i],"
+                 " button[aria-label*='Select a model' i], #model-selector-0-button")
+
+# The list's filter box. `#model-search-input` is what the live product renders; the placeholder
+# match is the version-independent fallback.
+MODEL_SEARCH = "#model-search-input, input[placeholder*='Search a model' i], input[type='search']"
+
+
+def selected_model(page):
+    """The model the reference is currently pointed at, read off its own chrome.
+
+    Read from the selector control rather than from `document.body.innerText`, which is what this
+    used to assert against. A body-text check passes while the dropdown is merely *open* showing the
+    model in its list, so it reports success for a selection that never happened - and a false
+    positive here is worse than the failure it hides, because `main` then photographs a whole pass
+    believing the two sides are on one model.
+
+    @param page: a Playwright page showing the reference.
+    @return: the model name as the product reports it, or an empty string when the control is
+        absent. Never None.
+    """
+    return page.evaluate(
+        """(sel) => {
+             const el = document.querySelector(sel);
+             if (!el) { return ''; }
+             const aria = el.getAttribute('aria-label') || '';
+             const m = aria.match(/Selected model:\\s*(.+)$/i);
+             return (m ? m[1] : el.textContent || '').trim();
+           }""",
+        MODEL_TRIGGER,
+    )
+
+
 def select_model(page):
-    """Pick MODEL explicitly. Returns False rather than proceeding with whatever was default."""
+    """Point the reference at MODEL, and confirm from its own chrome that it took.
+
+    Returns False rather than proceeding with whatever was default. The two sides must answer the
+    same prompts with the same model or a critic comparing rendering is partly comparing two
+    language models' prose, and the model name is painted in both products' chrome, so a divergence
+    is also a mechanical tell that sorts the pair.
+
+    @param page: a Playwright page showing the reference, with any first-run overlay dismissed.
+    @return: True only when the selector control itself reports MODEL afterwards. A short-circuit
+        True is returned when it already does, so the dropdown is not opened for nothing.
+    """
     try:
-        trigger = page.locator("button[aria-label*='Select a model' i], #model-selector-0-button")
+        already = selected_model(page)
+        if already == MODEL:
+            log(f"  model already {MODEL}")
+            return True
+        trigger = page.locator(MODEL_TRIGGER)
         if not trigger.count():
-            trigger = page.locator("button").filter(has_text="glimmer")
-        if not trigger.count():
-            log("  model selector not found")
+            log(f"  model selector not found (selectors: {MODEL_TRIGGER})")
             return False
         trigger.first.click()
         page.wait_for_timeout(700)
-        search = page.locator("input[placeholder*='Search a model' i], input[type='search']")
+        search = page.locator(MODEL_SEARCH)
         if search.count():
             search.first.fill(MODEL)
             page.wait_for_timeout(900)
-        option = page.locator(f"button:has-text('{MODEL}'), [role='option']:has-text('{MODEL}')")
+        # Restricted to `[role=option]`, and to an exact text match, on purpose. Filtering the list
+        # for a model that is present also renders a `Pull "<model>" from Ollama.com` button whose
+        # text contains the model name, so the previous `button:has-text(...)` matched two elements
+        # and `.first` picked whichever the DOM happened to order first - a coin flip between
+        # selecting the model and starting a download.
+        option = page.get_by_role("option").filter(has_text=re.compile(
+            rf"^\s*{re.escape(MODEL)}\s*$"))
+        if not option.count():
+            option = page.get_by_role("option").filter(has_text=MODEL)
         if not option.count():
             log(f"  model {MODEL} not offered")
             page.keyboard.press("Escape")
             return False
         option.first.click()
         page.wait_for_timeout(900)
-        return MODEL in page.locator("body").inner_text()
+        now = selected_model(page)
+        if now != MODEL:
+            log(f"  model selection did not take: chrome still reports {now!r}")
+            return False
+        return True
     except Exception as e:
         log(f"  select_model failed: {e}")
         return False
@@ -283,8 +352,20 @@ def main():
             # Selected here too. Leaving it to the default put a different model in the reference
             # than in JavaClaw on these viewports, so four of twelve pairs were not comparing the
             # same exchange at all.
+            #
+            # Raises rather than warning, which is the change this line needed. A warning in a
+            # capture log is not read by whoever is handed the images, and the divergence it
+            # describes is not cosmetic: both products paint the model name in their chrome, so a
+            # pair captured on two different models carries a mechanical tell that sorts it, on top
+            # of comparing two models' prose under the heading of comparing two interfaces. Failing
+            # the run leaves the state out of the manifest, and `pair-shots.py` then reports the
+            # missing pair instead of publishing a mismatched one.
             if not select_model(page):
-                log(f"  WARNING: {label} captured with the default model, not {MODEL}")
+                raise RuntimeError(
+                    f"{label}: could not select {MODEL}; the reference would be captured on the"
+                    f" container's default model while the other side runs on {MODEL}."
+                    f" Fix MODEL_TRIGGER/MODEL_SEARCH in this file rather than capturing anyway."
+                )
             shoot(page, f"{label}-light-empty", manifest)
             opened = False
             for sel in ["button[aria-label*='sidebar' i]", "button[aria-label*='menu' i]",
